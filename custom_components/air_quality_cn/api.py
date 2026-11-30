@@ -289,8 +289,10 @@ async def post_json(session, endpoint, params, timeout=30):
                 raise ApiError(f"{endpoint} 响应非 JSON: {e}") from e
     except ApiError:
         raise
+    except TimeoutError as e:
+        raise ApiError(f"{endpoint} 请求失败: 超时（{timeout} 秒）") from e
     except Exception as e:
-        raise ApiError(f"{endpoint} 请求失败: {e}") from e
+        raise ApiError(f"{endpoint} 请求失败: {str(e) or type(e).__name__}") from e
     if not isinstance(payload, dict) or not payload.get("success", False):
         raise ApiError(f"{endpoint} 返回 success=false")
     return payload
@@ -637,8 +639,10 @@ async def fetch_html(session, place, standard, timeout=30):
             html = await resp.text()
     except ApiError:
         raise
+    except TimeoutError as e:
+        raise ApiError(f"页面请求失败: 超时（{timeout} 秒）") from e
     except Exception as e:
-        raise ApiError(f"页面请求失败: {e}") from e
+        raise ApiError(f"页面请求失败: {str(e) or type(e).__name__}") from e
     return html
 
 

@@ -116,10 +116,25 @@ def test_map_502_falls_back_to_html_and_preserves_nearby_values(load_coordinator
 
 
 def test_map_502_and_html_timeout_fail_the_refresh(load_coordinator):
-    coordinator, session = load_coordinator(TimeoutError("offline sample"))
-    with pytest.raises(FakeUpdateFailed, match="页面请求失败"):
+    coordinator, session = load_coordinator(TimeoutError())
+    with pytest.raises(FakeUpdateFailed, match="页面请求失败.*超时.*30 秒"):
         asyncio.run(coordinator._async_update_data())
     assert [method for method, _url in session.calls] == ["POST", "GET"]
+    assert coordinator._update_count == 0
+
+
+def test_html_failure_keeps_fresh_nearby_weather(load_coordinator):
+    coordinator, session = load_coordinator(TimeoutError(), nearby={"temperature": 0})
+    data = asyncio.run(coordinator._async_update_data())
+    assert [method for method, _url in session.calls] == ["POST", "GET"]
+    assert data["temperature"] == 0 and data.get("aqi") is None
+    assert coordinator._update_count == 1
+
+
+def test_html_failure_does_not_count_cached_weather_as_fresh(load_coordinator):
+    coordinator, _session = load_coordinator(TimeoutError(), nearby={"temperature": 0}, cached=True)
+    with pytest.raises(FakeUpdateFailed, match="页面请求失败.*超时"):
+        asyncio.run(coordinator._async_update_data())
     assert coordinator._update_count == 0
 
 

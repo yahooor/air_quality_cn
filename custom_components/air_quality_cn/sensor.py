@@ -288,9 +288,9 @@ class AirQualityCoordinator(DataUpdateCoordinator):
                 html = await api.fetch_html(session, self.place, self.standard, timeout=30 if missing_aqi else 10)
                 fallback = api.parse_html(html)
             except (api.SkeletonPageError, api.ApiError) as e:
-                if missing_aqi:
+                if missing_aqi and not fresh_values:
                     raise UpdateFailed(str(e)) from e
-                _LOGGER.debug("回退页面时间不可用，保留 JSON 读数: %s", e)
+                _LOGGER.debug("回退页面不可用，保留本次 JSON 读数: %s", e)
             else:
                 if missing_aqi:
                     fresh_values = fresh_values or _has_readings(fallback)
