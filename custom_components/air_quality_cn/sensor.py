@@ -247,6 +247,7 @@ class AirQualityCoordinator(DataUpdateCoordinator):
         session = async_get_clientsession(self.hass)
         data = {}
         fresh_values = False
+        nearby_from_cache = False
 
         # ── 主路径：JSON 接口 ────────────────────────────────
         if self._lat is None or self._lon is None:
@@ -255,10 +256,10 @@ class AirQualityCoordinator(DataUpdateCoordinator):
         if self._lat is not None and self._lon is not None:
             # 附近数据（天气/首要污染物/预报）：与读数相互独立，失败不阻塞读数
             try:
-                nearby, from_cache = await self._nearby_data(session)
+                nearby, nearby_from_cache = await self._nearby_data(session)
                 if nearby:
                     data.update(nearby)
-                    fresh_values = not from_cache and _has_readings(nearby)
+                    fresh_values = not nearby_from_cache and _has_readings(nearby)
             except api.ApiError as e:
                 _LOGGER.info("附近数据接口失败（下次刷新重试）: %s", e)
 
@@ -282,7 +283,9 @@ class AirQualityCoordinator(DataUpdateCoordinator):
 
         # 当已有正确的 JSON 读数时，匹配的页面也可补充缺失的采样时间。
         missing_aqi = data.get("aqi") is None
-        missing_time = data.get("update_time") is None and data.get("nearby_update_time") is None
+        missing_time = data.get("update_time") is None and (
+            nearby_from_cache or data.get("nearby_update_time") is None
+        )
         if missing_aqi or missing_time:
             try:
                 html = await api.fetch_html(session, self.place, self.standard, timeout=30 if missing_aqi else 10)

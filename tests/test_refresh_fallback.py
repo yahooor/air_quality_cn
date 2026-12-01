@@ -212,6 +212,19 @@ def test_cached_weather_alone_does_not_make_the_current_poll_successful(load_coo
     assert coordinator._update_count == 0
 
 
+def test_cached_station_timestamp_does_not_skip_newer_matching_html(load_coordinator):
+    old_stamp = datetime(2040, 4, 5, 10, tzinfo=timezone.utc)
+    response = FakeResponse(body=("<p>AQI (中国标准) 35</p>"
+                                  "<div class='update-time'>2040-04-05T13:00:00</div>"))
+    coordinator, session = load_coordinator(
+        response, nearby={"nearby_update_time": old_stamp, "temperature": 20}, map_aqi=35, cached=True
+    )
+    data = asyncio.run(coordinator._async_update_data())
+    assert [verb for verb, _ in session.calls] == ["POST", "POST", "GET"]
+    assert data["update_time"] == datetime(2040, 4, 5, 13, tzinfo=timezone.utc)
+    assert data["temperature"] == 20
+
+
 def test_no_extra_html_fetch_if_same_station_timestamp_is_present(load_coordinator):
     stamp = datetime(2040, 4, 5, 10, tzinfo=timezone.utc)
     coordinator, session = load_coordinator(FakeResponse(), nearby={"nearby_update_time": stamp}, map_aqi=35)
