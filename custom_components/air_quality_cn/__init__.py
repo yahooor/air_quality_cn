@@ -1,9 +1,12 @@
 """Air Quality CN - Home Assistant 自定义集成"""
 import logging
+from datetime import datetime
 
 import voluptuous as vol
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, ServiceCall
+from homeassistant.exceptions import ConfigEntryNotReady
+from homeassistant.helpers.event import async_call_later
 
 # 预导入平台模块：集成模块本身由 loader 在执行器线程导入，
 # 在此处一并导入各平台可避免 async_forward_entry_setups 在事件循环内做磁盘导入
@@ -23,6 +26,7 @@ from .sensor import AirQualityCoordinator
 PLATFORMS = ["sensor", "weather"]
 
 SERVICE_REFRESH = "refresh"
+_FIRST_REFRESH_RETRY_DELAY_SECONDS = 60
 
 REFRESH_SCHEMA = vol.Schema({})
 
@@ -81,13 +85,24 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     )
     hass.data[DOMAIN][entry.entry_id] = {"coordinator": coordinator}
 
+    first_refresh_failed = False
     try:
         await coordinator.async_config_entry_first_refresh()
-    except Exception as e:
+    except ConfigEntryNotReady as e:
+        first_refresh_failed = True
         _LOGGER.error("首次数据刷新失败: %s，仍将创建实体。", e)
 
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     entry.async_on_unload(entry.add_update_listener(_async_update_listener))
+    if first_refresh_failed and scan_interval * 60 > _FIRST_REFRESH_RETRY_DELAY_SECONDS:
+        async def retry_first_refresh(_now: datetime) -> None:
+            if not coordinator.last_update_success:
+                await coordinator.async_request_refresh()
+
+        # 首刷失败后提前尝试一次，避免只能等待下一轮常规轮询。
+        entry.async_on_unload(
+            async_call_later(hass, _FIRST_REFRESH_RETRY_DELAY_SECONDS, retry_first_refresh)
+        )
     return True
 
 

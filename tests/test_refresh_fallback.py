@@ -4,9 +4,10 @@ import sys
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from importlib import import_module
+from importlib.util import spec_from_file_location
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -101,6 +102,103 @@ def load_coordinator(monkeypatch):
     finally:
         for key in ("api", "const", "sensor"):
             sys.modules.pop(f"{package}.{key}", None)
+
+
+@pytest.fixture
+def load_entry_setup(load_coordinator, monkeypatch):
+    """Load integration setup with a controllable HA timer and entry lifecycle."""
+    package = sys.modules["_aq_refresh_under_test"]
+    monkeypatch.setitem(sys.modules, f"{package.__name__}.weather", ModuleType("weather"))
+    monkeypatch.setitem(sys.modules, "voluptuous", SimpleNamespace(Schema=lambda value: value))
+    monkeypatch.setattr(sys.modules["homeassistant.core"], "ServiceCall", object, raising=False)
+
+    class ConfigEntryNotReady(Exception):
+        """HA's expected first-refresh failure."""
+
+    monkeypatch.setitem(sys.modules, "homeassistant.exceptions",
+                        SimpleNamespace(ConfigEntryNotReady=ConfigEntryNotReady))
+    pending: list = []
+
+    def call_later(_hass, delay: int, callback):
+        timer = (delay, callback)
+        pending.append(timer)
+
+        def cancel() -> None:
+            if timer in pending:
+                pending.remove(timer)
+
+        return cancel
+
+    monkeypatch.setitem(sys.modules, "homeassistant.helpers.event", SimpleNamespace(async_call_later=call_later))
+    spec = spec_from_file_location(package.__name__, Path(package.__path__[0]) / "__init__.py")
+    spec.loader.exec_module(package)
+    return package, pending, ConfigEntryNotReady
+
+
+@pytest.mark.parametrize("action", [
+    "retry", "still_down", "recovered", "unload", "short_interval", "success", "unexpected_error",
+])
+def test_first_refresh_retry_is_one_shot_and_entry_scoped(load_entry_setup, monkeypatch, action: str) -> None:
+    integration, pending, not_ready = load_entry_setup
+    unload_callbacks: list = []
+    first_error = (
+        RuntimeError("unexpected setup error") if action == "unexpected_error"
+        else not_ready("页面请求失败: 超时（30 秒）")
+    )
+    coordinator = SimpleNamespace(last_update_success=action == "success")
+    coordinator.async_config_entry_first_refresh = AsyncMock(
+        side_effect=None if coordinator.last_update_success else first_error,
+    )
+
+    async def refresh() -> None:
+        coordinator.last_update_success = action == "retry"
+
+    coordinator.async_request_refresh = AsyncMock(side_effect=refresh)
+    monkeypatch.setattr(integration, "AirQualityCoordinator", Mock(return_value=coordinator))
+    forward = AsyncMock()
+    hass = SimpleNamespace(
+        data={}, services=SimpleNamespace(has_service=Mock(return_value=True)),
+        config_entries=SimpleNamespace(async_forward_entry_setups=forward),
+    )
+    entry = SimpleNamespace(
+        entry_id="test-entry", data={"place": "test/region/site"},
+        options={"scan_interval": 1} if action == "short_interval" else {},
+        async_on_unload=unload_callbacks.append, add_update_listener=Mock(return_value=lambda: None),
+    )
+
+    async def run() -> None:
+        if action == "unexpected_error":
+            with pytest.raises(RuntimeError, match="unexpected setup error"):
+                await integration.async_setup_entry(hass, entry)
+            forward.assert_not_awaited()
+            assert not pending
+            return
+
+        assert await integration.async_setup_entry(hass, entry)
+        forward.assert_awaited_once_with(entry, ["sensor", "weather"])
+        coordinator.async_config_entry_first_refresh.assert_awaited_once()
+        coordinator.async_request_refresh.assert_not_awaited()
+        if action in {"short_interval", "success"}:
+            assert not pending
+            return
+        assert len(pending) == 1
+        assert pending[0][0] == 60
+        if action == "unload":
+            for callback in unload_callbacks:
+                callback()
+        else:
+            if action == "recovered":
+                coordinator.last_update_success = True
+            _, callback = pending.pop()
+            await callback(datetime.now(timezone.utc))
+        assert not pending
+        if action in {"retry", "still_down"}:
+            coordinator.async_request_refresh.assert_awaited_once()
+            assert coordinator.last_update_success is (action == "retry")
+        else:
+            coordinator.async_request_refresh.assert_not_awaited()
+
+    asyncio.run(run())
 
 
 def test_map_502_falls_back_to_html_and_preserves_nearby_values(load_coordinator):
