@@ -11,8 +11,8 @@ release.py — air_quality_cn 一键发布脚本
 
 功能:
     1. Preflight 检查（工作区干净、本地已推送、远程 tag 不重复、Token 获取）
-    2. 更新 manifest.json 版本号
-    3. 通过 Git Data API 提交所有变更（绕过 git push 网络问题）
+    2. 生成更新版本号后的 manifest.json
+    3. 通过 Git Data API 提交 manifest.json（绕过 git push 网络问题）
     4. 创建 Git Tag
     5. 创建 GitHub Release
     6. 同步本地 git
@@ -156,10 +156,14 @@ def get_token():
 # ─── Preflight 检查 ──────────────────────────────────────────────
 def check_git_clean():
     """检查工作区是否干净"""
-    result = subprocess.run(
-        ["git", "status", "--porcelain"],
-        capture_output=True, text=True, timeout=5,
-    )
+    try:
+        result = subprocess.run(
+            ["git", "status", "--porcelain"],
+            capture_output=True, text=True, timeout=5, check=True,
+        )
+    except (OSError, subprocess.SubprocessError) as e:
+        fail(f"无法核对工作区状态: {e}")
+        return False
     if result.stdout.strip():
         fail("工作区不干净，请先提交或暂存变更:")
         print(result.stdout.strip())
@@ -168,12 +172,12 @@ def check_git_clean():
 
 
 def check_local_pushed():
-    """检查本地 main 是否已推送到远程。
-
-    sync_local 会 reset --hard origin/main，若本地存在未推送提交会被丢弃，
-    因此发布前必须确保本地与远程一致。
-    """
+    """发布前确认本地 main 与远程提交一致。"""
     try:
+        branch = subprocess.check_output(["git", "branch", "--show-current"], text=True, timeout=5).strip()
+        if branch != BRANCH:
+            fail(f"发布需要从本地 {BRANCH} 分支执行")
+            return None
         subprocess.run(
             ["git", "fetch", "origin", BRANCH],
             capture_output=True, timeout=60, check=True,
@@ -186,15 +190,13 @@ def check_local_pushed():
             ["git", "rev-parse", f"origin/{BRANCH}"],
             capture_output=True, text=True, timeout=5, check=True,
         ).stdout.strip()
-    except Exception as e:
-        warn(f"无法比对本地/远程 HEAD（跳过检查）: {e}")
-        return True
+    except (OSError, subprocess.SubprocessError) as e:
+        fail(f"无法比对本地与远程 HEAD，发布已中止: {e}")
+        return None
     if local != remote:
-        fail(f"本地 {BRANCH} 与远程不一致（存在未推送提交），请先执行:")
-        print(f"  git push origin {BRANCH}")
-        print("  否则 sync_local 的 reset --hard 会丢弃这些提交")
-        return False
-    return True
+        fail(f"本地 {BRANCH} 与远程不一致，请先核对 git status 和 git log")
+        return None
+    return local
 
 
 def check_remote_tag(tag_name, token):
@@ -226,55 +228,25 @@ def read_current_version():
     return manifest.get("version", "unknown")
 
 
-def update_manifest(new_version):
-    """更新 manifest.json 中的版本号"""
-    with open(MANIFEST_PATH, "r", encoding="utf-8") as f:
-        content = f.read()
-
-    old_version_match = re.search(r'"version"\s*:\s*"([^"]+)"', content)
-    if not old_version_match:
-        fail("manifest.json 中未找到 version 字段")
-        return False
-
-    old_version = old_version_match.group(1)
-    new_content = content.replace(f'"version": "{old_version}"', f'"version": "{new_version}"')
-
-    with open(MANIFEST_PATH, "w", encoding="utf-8") as f:
-        f.write(new_content)
-
+def updated_manifest(commit_sha, new_version):
+    """从指定提交生成版本文件，保留本地工作区和原文件的行尾。"""
+    content = subprocess.check_output(["git", "show", f"{commit_sha}:{MANIFEST_PATH}"], timeout=5)
+    old_version = json.loads(content)["version"]
+    updated, count = re.subn(
+        rb'("version"\s*:\s*)"[^"]+"',
+        lambda match: match[1] + json.dumps(new_version).encode(),
+        content,
+        count=1,
+    )
+    if count != 1 or json.loads(updated)["version"] != new_version:
+        raise ValueError("manifest.json 无法核对版本字段")
     ok(f"manifest.json: {old_version} → {new_version}")
-    return True
+    return updated
 
 
 # ─── Git Data API 提交 ───────────────────────────────────────────
-def get_changed_files():
-    """获取所有已修改/新增的文件路径"""
-    result = subprocess.run(
-        ["git", "diff", "--name-only", "HEAD"],
-        capture_output=True, text=True, timeout=5,
-    )
-    changed = result.stdout.strip().split("\n") if result.stdout.strip() else []
-
-    # 也检查暂存区
-    result2 = subprocess.run(
-        ["git", "diff", "--cached", "--name-only"],
-        capture_output=True, text=True, timeout=5,
-    )
-    staged = result2.stdout.strip().split("\n") if result2.stdout.strip() else []
-
-    # 检查未跟踪的文件
-    result3 = subprocess.run(
-        ["git", "ls-files", "--others", "--exclude-standard"],
-        capture_output=True, text=True, timeout=5,
-    )
-    untracked = result3.stdout.strip().split("\n") if result3.stdout.strip() else []
-
-    all_files = list(set(changed + staged + untracked))
-    return [f for f in all_files if f]  # 过滤空字符串
-
-
-def git_commit_via_api(token, version, commit_message):
-    """通过 Git Data API 提交所有变更文件（单次 commit）"""
+def git_commit_via_api(token, version, commit_message, expected_sha):
+    """仅在远端仍指向已核对的提交时创建版本变更。"""
     header("Git Data API 提交")
 
     # 获取 main 分支当前 commit SHA
@@ -287,6 +259,9 @@ def git_commit_via_api(token, version, commit_message):
         fail("无法获取 main 分支引用")
         return None
     head_sha = ref["object"]["sha"]
+    if head_sha != expected_sha:
+        fail("预检后远端分支已变化，发布已中止")
+        return None
     ok(f"HEAD: {head_sha[:8]}")
 
     # 获取 HEAD commit 的 tree SHA
@@ -299,47 +274,21 @@ def git_commit_via_api(token, version, commit_message):
         return None
     base_tree_sha = head_commit["tree"]["sha"]
 
-    # 获取变更文件列表
-    changed_files = get_changed_files()
-    if not changed_files:
-        warn("没有检测到本地变更文件，仅更新 manifest.json")
-        changed_files = [MANIFEST_PATH]
-
-    info(f"变更文件: {', '.join(changed_files)}")
-
-    # 为每个文件创建 blob
-    tree_items = []
-    for filepath in changed_files:
-        if not os.path.exists(filepath):
-            warn(f"文件不存在，跳过: {filepath}")
-            continue
-
-        with open(filepath, "rb") as f:
-            file_content = f.read()
-
-        info(f"创建 blob: {filepath} ({len(file_content)} bytes)")
-        blob = api_request(
-            f"https://api.github.com/repos/{OWNER}/{REPO}/git/blobs",
-            method="POST",
-            data={
-                "content": base64.b64encode(file_content).decode(),
-                "encoding": "base64",
-            },
-            token=token,
-        )
-        if not blob:
-            fail(f"创建 blob 失败: {filepath}")
-            return None
-        tree_items.append({
-            "path": filepath,
-            "mode": "100644",
-            "type": "blob",
-            "sha": blob["sha"],
-        })
-
-    if not tree_items:
-        fail("没有文件需要提交")
+    try:
+        file_content = updated_manifest(head_sha, version)
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError) as e:
+        fail(f"无法生成版本文件: {e}")
         return None
+    blob = api_request(
+        f"https://api.github.com/repos/{OWNER}/{REPO}/git/blobs",
+        method="POST",
+        data={"content": base64.b64encode(file_content).decode(), "encoding": "base64"},
+        token=token,
+    )
+    if not blob:
+        fail(f"创建 blob 失败: {MANIFEST_PATH}")
+        return None
+    tree_items = [{"path": MANIFEST_PATH, "mode": "100644", "type": "blob", "sha": blob["sha"]}]
 
     # 创建 tree
     info("创建 tree...")
@@ -450,16 +399,16 @@ def create_release(tag_name, version, changelog, token):
 
 
 # ─── 同步本地 ────────────────────────────────────────────────────
-def sync_local(tag_name):
-    """尝试同步本地 git 到远程状态"""
+def sync_local(commit_sha):
+    """仅快进到本次发布提交，保留工作区其他改动。"""
     header("同步本地")
     try:
         subprocess.run(["git", "fetch", "origin", BRANCH], timeout=30, check=True)
-        subprocess.run(["git", "reset", "--hard", f"origin/{BRANCH}"], timeout=5, check=True)
-        ok("本地 main 已同步到远程")
-    except Exception as e:
-        warn(f"同步本地失败（不影响发布）: {e}")
-        print("  稍后网络恢复后运行: git fetch origin && git reset --hard origin/main")
+        subprocess.run(["git", "merge", "--ff-only", commit_sha], timeout=10, check=True)
+        ok("本地 main 已同步到发布提交")
+    except (OSError, subprocess.SubprocessError) as e:
+        warn(f"本地未同步，GitHub Release 已发布: {e}")
+        print(f"  检查 git status，保留本地变更后运行: git merge --ff-only {commit_sha}")
 
 
 # ─── 主流程 ──────────────────────────────────────────────────────
@@ -491,7 +440,7 @@ def main():
         fail("无法获取 GitHub Token")
         print("  请确保 git credential 已配置，或设置 GITHUB_TOKEN 环境变量")
         sys.exit(1)
-    ok(f"Token: {token[:8]}...{token[-4:]}")
+    ok("已读取 GitHub 凭据")
 
     # 工作区
     info("检查工作区...")
@@ -501,7 +450,8 @@ def main():
 
     # 本地提交已推送
     info("检查本地提交是否已推送...")
-    if not check_local_pushed():
+    expected_sha = check_local_pushed()
+    if expected_sha is None:
         sys.exit(1)
     ok("本地与远程一致")
 
@@ -521,17 +471,10 @@ def main():
     current_version = read_current_version()
     info(f"当前版本: {current_version}")
 
-    # ── Stage 2: 更新版本号 ──
-    header("更新版本号")
-    if not update_manifest(version):
-        sys.exit(1)
-
-    # ── Stage 3: Git Data API 提交 ──
-    commit_sha = git_commit_via_api(token, version, commit_message)
+    # ── Stage 2–3: 生成版本文件并提交 ──
+    commit_sha = git_commit_via_api(token, version, commit_message, expected_sha)
     if not commit_sha:
         fail("提交失败，已中止")
-        print(f"\n  已完成操作: manifest.json 已更新为 {version}")
-        print(f"  恢复建议: git checkout -- {MANIFEST_PATH}")
         sys.exit(1)
 
     # ── Stage 4: 创建 Tag ──
@@ -543,7 +486,7 @@ def main():
         sys.exit(1)
 
     # ── Stage 6: 同步本地 ──
-    sync_local(tag_name)
+    sync_local(commit_sha)
 
     # ── 完成 ──
     print(f"\n{'='*60}")

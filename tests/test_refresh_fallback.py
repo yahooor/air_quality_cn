@@ -225,6 +225,20 @@ def test_cached_station_timestamp_does_not_skip_newer_matching_html(load_coordin
     assert data["temperature"] == 20
 
 
+def test_empty_nearby_response_is_retried(load_coordinator, monkeypatch):
+    coordinator, session = load_coordinator(FakeResponse(), nearby={}, cached=True)
+    fetch = AsyncMock(side_effect=[
+        {"data": {"nearby": []}},
+        {"data": {"nearby": [{"latest": {"weather": {"temp_c": 0}}}]}},
+    ])
+    monkeypatch.setattr(sys.modules["_aq_refresh_under_test.api"], "fetch_nearby", fetch)
+    assert asyncio.run(coordinator._nearby_data(session))[1] is False
+    readings, cached = asyncio.run(coordinator._nearby_data(session))
+    assert not cached and readings["temperature"] == 0
+    assert fetch.await_count == 2
+    assert asyncio.run(coordinator._nearby_data(session))[1] is True
+
+
 def test_no_extra_html_fetch_if_same_station_timestamp_is_present(load_coordinator):
     stamp = datetime(2040, 4, 5, 10, tzinfo=timezone.utc)
     coordinator, session = load_coordinator(FakeResponse(), nearby={"nearby_update_time": stamp}, map_aqi=35)

@@ -538,22 +538,23 @@ def parse_weather_forecast(payload):
 
 
 def parse_nearby(payload, *, place_id=None):
-    """沿用最近站的天气及预报；指定地点时，时间戳仅取对应站。"""
+    """最近站提供天气及预报，指定站提供自身污染物与采样时间。"""
     data = {}
     nearby = (payload.get("data") or {}).get("nearby") or []
     if not nearby:
         return data
     latest = nearby[0].get("latest") or {}
     data.update(parse_weather(latest.get("weather") or {}))
-    for b in latest.get("bulletins") or []:
-        if b.get("type") == "MAIN_POLLUTANT" and b.get("text2"):
-            data["primary_pollutant"] = b["text2"]
-            break
-    time_row = nearby[0] if place_id is None else next(
+    station = nearby[0] if place_id is None else next(
         (row for row in nearby if ((row.get("place") or {}).get("place_id") or "").strip("/") == place_id.strip("/")),
         None,
     )
-    station_time = parse_site_time(((time_row or {}).get("latest") or {}).get("update_time"))
+    station_latest = (station or {}).get("latest") or {}
+    for b in station_latest.get("bulletins") or []:
+        if b.get("type") == "MAIN_POLLUTANT" and b.get("text2"):
+            data["primary_pollutant"] = b["text2"]
+            break
+    station_time = parse_site_time(station_latest.get("update_time"))
     if station_time is not None:
         data["nearby_update_time"] = station_time
     forecast = []

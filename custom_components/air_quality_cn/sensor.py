@@ -232,7 +232,8 @@ class AirQualityCoordinator(DataUpdateCoordinator):
         wf = api.parse_weather_forecast(payload)
         parsed["wf_hourly"] = wf.get("hourly") or []
         parsed["wf_daily"] = wf.get("daily") or []
-        self._nearby_cache = (now, parsed)
+        if _has_readings(parsed):
+            self._nearby_cache = (now, parsed)
         return parsed, False
 
     async def async_request_refresh_forced(self):

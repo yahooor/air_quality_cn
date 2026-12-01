@@ -152,6 +152,21 @@ def test_summarize_history_synthetic():
 
 # ─── 附近数据解析 ────────────────────────────────────────────────
 
+def test_nearby_pollutant_matches_selected_station():
+    payload = {"data": {"nearby": [
+        {"place": {"place_id": "other"}, "latest": {"weather": {"temp_c": 0}, "bulletins": [
+            {"type": "MAIN_POLLUTANT", "text2": "PM10"},
+        ]}},
+        {"place": {"place_id": "selected"}, "latest": {"bulletins": [
+            {"type": "MAIN_POLLUTANT", "text2": "O3"},
+        ]}},
+    ]}}
+    selected = api.parse_nearby(payload, place_id="selected")
+    assert selected["primary_pollutant"] == "O3" and selected["temperature"] == 0
+    assert "primary_pollutant" not in api.parse_nearby(payload, place_id="missing")
+    assert api.parse_nearby(payload)["primary_pollutant"] == "PM10"
+
+
 def test_parse_nearby_beijing():
     payload = load_fixture("nearby_beijing.json")
     data = api.parse_nearby(payload)
